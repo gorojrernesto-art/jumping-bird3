@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>Flappy Bird with Leaderboard</title>
+<style>
+  :root { --sky:#7ec8e3; --ink:#1f2d3d; --page:#153243; --gold:#ffd23f; --panel:#fffaf0; }
+  * { box-sizing:border-box; }
+  html,body { margin:0; height:100%; background:var(--page); color:#fff;
+    font-family:"Trebuchet MS","Segoe UI",sans-serif; overflow:hidden; touch-action:manipulation;
+    -webkit-user-select:none; user-select:none; }
+  body { display:flex; align-items:center; justify-content:center; }
+  #wrap { position:relative; height:100%; max-width:100%; aspect-ratio:2/3; background:var(--sky); }
+  canvas { width:100%; height:100%; display:block; cursor:pointer; }
+  #bar { position:absolute; top:8px; left:8px; right:8px; display:flex; justify-content:space-between; gap:8px; pointer-events:none; }
+  #bar button { pointer-events:auto; }
+  button { font:inherit; font-weight:bold; background:var(--gold); color:var(--ink); border:2px solid var(--ink);
+    border-radius:8px; padding:6px 12px; cursor:pointer; }
+  button.alt { background:#fff; }
+  button:hover { filter:brightness(1.05); }
+  :focus-visible { outline:3px solid #ff6b35; outline-offset:2px; }
+  .modal { position:absolute; inset:0; background:rgba(21,50,67,.7); display:none; align-items:center; justify-content:center; padding:16px; }
+  .modal.open { display:flex; }
+  .card { background:var(--panel); color:var(--ink); border:3px solid var(--ink); border-radius:12px; padding:18px; width:100%; max-width:340px;
+    max-height:90%; overflow:auto; -webkit-user-select:text; user-select:text; }
+  .card h2 { margin:0 0 12px; font-size:22px; }
+  label { display:block; font-size:14px; margin:10px 0 4px; }
+  input { width:100%; font:inherit; padding:8px; border:2px solid var(--ink); border-radius:6px; background:#fff; color:var(--ink); }
+  .row { display:flex; gap:8px; margin-top:14px; flex-wrap:wrap; }
+  .msg { min-height:20px; margin-top:10px; font-size:14px; color:#b3261e; }
+  .msg.ok { color:#1b6e2d; }
+  ol { margin:0; padding:0; list-style:none; }
+  li { display:flex; gap:8px; padding:7px 4px; border-bottom:1px solid #e3d9bf; align-items:center; }
+  li .rank { width:26px; font-weight:bold; }
+  li .name { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  li .pts { font-weight:bold; }
+  li.me { background:#fff1b8; }
+  .note { font-size:13px; color:#555; margin:10px 0 0; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="400" height="600" tabindex="0" aria-label="Flappy bird game. Press space or tap to flap."></canvas>
+
+  <div id="bar">
+    <button id="btnAccount" class="alt">Log in</button>
+    <button id="btnBoard">Leaderboard</button>
+  </div>
+
+  <!-- Login / sign up -->
+  <div class="modal" id="authModal" role="dialog" aria-modal="true" aria-labelledby="authTitle">
+    <div class="card">
+      <h2 id="authTitle">Log in to save your score</h2>
+      <label for="uName">Username (3–16 letters, numbers, _)</label>
+      <input id="uName" autocomplete="username" maxlength="16">
+      <label for="uPass">Password (6+ characters)</label>
+      <input id="uPass" type="password" autocomplete="current-password">
+      <div class="row">
+        <button id="btnLogin">Log in</button>
+        <button id="btnSignup" class="alt">Create account</button>
+        <button id="btnAuthClose" class="alt">Close</button>
+      </div>
+      <div class="msg" id="authMsg" role="alert"></div>
+    </div>
+  </div>
+
+  <!-- Public leaderboard -->
+  <div class="modal" id="boardModal" role="dialog" aria-modal="true" aria-labelledby="boardTitle">
+    <div class="card">
+      <h2 id="boardTitle">Top 10 players</h2>
+      <ol id="boardList"></ol>
+      <p class="note" id="boardNote"></p>
+      <div class="row"><button id="btnBoardClose" class="alt">Close</button></div>
+    </div>
+  </div>
+</div>
+
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
+<script>
+// ====== 1. PASTE YOUR FIREBASE CONFIG HERE (see README.md) ======
+var firebaseConfig = {
+  apiKey: "PASTE_API_KEY",
+  authDomain: "PASTE_PROJECT.firebaseapp.com",
+  projectId: "PASTE_PROJECT_ID",
+  appId: "PASTE_APP_ID"
+};
+// ================================================================
+
+(function () {
+  "use strict";
+  var $ = function (id) { return document.getElementById(id); };
+
+  // ---------- Backend (Firebase) ----------
+  var online = !!(window.firebase && firebaseConfig.apiKey && firebaseConfig.apiKey.indexOf("PASTE") !== 0);
+  var auth, db, user = null, username = "";
+  if (online) {
+    firebase.initializeApp(firebaseConfig);
+    auth = firebase.auth();
+    db = firebase.firestore();
+  }
+  var EMAIL_DOMAIN = "@flappy-game.example";
+
+  function openModal(id) { $(id).classList.add("open"); }
+  function closeModal(id) { $(id).classList.remove("open"); }
+  function setMsg(t, ok) { $("authMsg").textContent = t; $("authMsg").className = "msg" + (ok ? " ok" : ""); }
+
+  function friendly(err) {
+    var c = err && err.code || "";
+    if (c.indexOf("email-already-in-use") > -1) return "That username is taken.";
+    if (c.indexOf("weak-password") > -1) return "Password needs 6+ characters.";
+    if (c.indexOf("invalid-credential") > -1 || c.indexOf("wrong-password") > -1 || c.indexOf("user-not-found") > -1)
+      return "Wrong username or password.";
+    if (c.indexOf("network") > -1) return "No connection. Check your internet and try again.";
+    return "Something went wrong. Try again.";
+  }
+
+  function cleanName() {
+    var n = $("uName").value.trim().toLowerCase();
+    if (!/^[a-z0-9_]{3,16}$/.test(n)) { setMsg("Username must be 3–16 letters, numbers or _."); return null; }
+    return n;
+  }
+
+  function submitAuth(isSignup) {
+    if (!online) { setMsg("Online features are not set up yet. See README.md."); return; }
+    var n = cleanName(); if (!n) return;
+    var pw = $("uPass").value;
+    setMsg("Please wait…", true);
+    var p = isSignup ? auth.createUserWithEmailAndPassword(n + EMAIL_DOMAIN, pw)
+                     : auth.signInWithEmailAndPassword(n + EMAIL_DOMAIN, pw);
+    p.then(function () { $("uPass").value = ""; setMsg(""); closeModal("authModal"); })
+     .catch(function (e) { setMsg(friendly(e)); });
+  }
+
+  $("btnLogin").onclick = function () { submitAuth(false); };
+  $("btnSignup").onclick = function () { submitAuth(true); };
+  $("btnAuthClose").onclick = function () { closeModal("authModal"); };
+  $("btnAccount").onclick = function () {
+    $("btnAccount").blur();
+    if (user) { auth.signOut(); } else { setMsg(""); openModal("authModal"); $("uName").focus(); }
+  };
+
+  if (online) {
+    auth.onAuthStateChanged(function (u) {
+      user = u;
+      username = u ? u.email.split("@")[0] : "";
+      $("btnAccount").textContent = u ? username + " · Log out" : "Log in";
+      if (u) {
+        db.collection("scores").doc(u.uid).get().then(function (d) {
+          if (d.exists && d.data().best > best) { best = d.data().best; saveLocalBest(); }
+        }).catch(function () {});
+      }
+    });
+  }
+
+  function postScore(s) {
+    if (!online || !user || s < 1) return;
+    var ref = db.collection("scores").doc(user.uid);
+    ref.get().then(function (d) {
+      if (d.exists && d.data().best >= s) return;
+      return ref.set({ name: username, best: s, updatedAt: firebase.firestore.FieldValue.serverTimestamp() });
+    }).catch(function () {});
+  }
+
+  // ---------- Leaderboard ----------
+  function showBoard() {
+    var list = $("boardList"), note = $("boardNote");
+    list.textContent = ""; note.textContent = "Loading…";
+    openModal("boardModal");
+    if (!online) { note.textContent = "Online leaderboard is not set up yet. See README.md."; return; }
+    db.collection("scores").orderBy("best", "desc").limit(10).get().then(function (snap) {
+      note.textContent = snap.empty ? "No scores yet. Be the first!" : (user ? "" : "Log in to put your name on the board.");
+      var i = 0;
+      snap.forEach(function (d) {
+        i++;
+        var li = document.createElement("li");
+        if (user && d.id === user.uid) li.className = "me";
+        var r = document.createElement("span"); r.className = "rank"; r.textContent = i + ".";
+        var n = document.createElement("span"); n.className = "name"; n.textContent = d.data().name;
+        var p = document.createElement("span"); p.className = "pts"; p.textContent = d.data().best;
+        li.appendChild(r); li.appendChild(n); li.appendChild(p); list.appendChild(li);
+      });
+    }).catch(function () { note.textContent = "Couldn’t load the leaderboard. Try again later."; });
+  }
+  $("btnBoard").onclick = function () { $("btnBoard").blur(); showBoard(); };
+  $("btnBoardClose").onclick = function () { closeModal("boardModal"); };
+
+  // ---------- Game ----------
+  var canvas = $("game"), ctx = canvas.getContext("2d");
+  var W = canvas.width, H = canvas.height;
+  var GRAVITY = 0.45, FLAP = -7.6, PIPE_W = 64, PIPE_GAP = 150, PIPE_SPEED = 2.4, PIPE_EVERY = 95, GROUND_H = 80;
+  var state = "ready", bird, pipes, score, frame, groundX, overTimer = 0;
+  var best = 0;
+  try { best = parseInt(localStorage.getItem("flappyBest"), 10) || 0; } catch (e) {}
+  function saveLocalBest() { try { localStorage.setItem("flappyBest", String(best)); } catch (e) {} }
+
+  function reset() {
+    bird = { x: 100, y: H / 2 - 40, vy: 0, r: 14 };
+    pipes = []; score = 0; frame = 0; groundX = 0;
+  }
+  reset();
+
+  function anyModalOpen() { return document.querySelector(".modal.open") !== null; }
+
+  function flap() {
+    if (anyModalOpen()) return;
+    if (state === "ready") state = "playing";
+    if (state === "playing") bird.vy = FLAP;
+    else if (state === "over" && overTimer <= 0) { reset(); state = "ready"; }
+  }
+  window.addEventListener("keydown", function (e) {
+    var t = e.target.tagName;
+    if (t === "INPUT" || t === "BUTTON") return;
+    if (e.code === "Space" || e.code === "ArrowUp") { e.preventDefault(); if (!e.repeat) flap(); }
+  });
+  canvas.addEventListener("pointerdown", function (e) { e.preventDefault(); flap(); });
+
+  function addPipe() {
+    var minTop = 60, maxTop = H - GROUND_H - PIPE_GAP - 60;
+    pipes.push({ x: W + 10, top: minTop + Math.random() * (maxTop - minTop), passed: false });
+  }
+
+  function die() {
+    state = "over"; overTimer = 30;
+    if (score > best) { best = score; saveLocalBest(); }
+    postScore(score);
+  }
+
+  function update() {
+    if (state === "over") {
+      if (overTimer > 0) overTimer--;
+      if (bird.y + bird.r < H - GROUND_H) { bird.vy += GRAVITY; bird.y += bird.vy; }
+      return;
+    }
+    groundX = (groundX - PIPE_SPEED) % 24;
+    if (state === "ready") { bird.y = H / 2 - 40 + Math.sin(Date.now() / 220) * 8; return; }
+
+    frame++;
+    bird.vy += GRAVITY; bird.y += bird.vy;
+    if (frame % PIPE_EVERY === 1) addPipe();
+
+    for (var i = pipes.length - 1; i >= 0; i--) {
+      var p = pipes[i];
+      p.x -= PIPE_SPEED;
+      if (!p.passed && p.x + PIPE_W < bird.x - bird.r) { p.passed = true; score++; }
+      if (p.x + PIPE_W < -10) pipes.splice(i, 1);
+      var hitX = bird.x + bird.r > p.x && bird.x - bird.r < p.x + PIPE_W;
+      var hitY = bird.y - bird.r < p.top || bird.y + bird.r > p.top + PIPE_GAP;
+      if (hitX && hitY) die();
+    }
+    if (bird.y - bird.r < 0) { bird.y = bird.r; bird.vy = 0; }
+    if (bird.y + bird.r > H - GROUND_H) { bird.y = H - GROUND_H - bird.r; die(); }
+  }
+
+  function cloud(x, y, s) {
+    ctx.fillStyle = "rgba(255,255,255,0.75)";
+    ctx.beginPath();
+    ctx.arc(x, y, 18 * s, 0, 6.3); ctx.arc(x + 20 * s, y - 8 * s, 22 * s, 0, 6.3); ctx.arc(x + 44 * s, y, 18 * s, 0, 6.3);
+    ctx.fill();
+  }
+
+  function pipe(p) {
+    var capH = 22, o = 5, by = p.top + PIPE_GAP, gy = H - GROUND_H;
+    ctx.fillStyle = "#4caf50"; ctx.strokeStyle = "#2e6b30"; ctx.lineWidth = 3;
+    function box(x, y, w, h) { ctx.fillRect(x, y, w, h); ctx.strokeRect(x, y, w, h); }
+    box(p.x, -3, PIPE_W, p.top - capH + 3);
+    box(p.x - o, p.top - capH, PIPE_W + o * 2, capH);
+    box(p.x, by + capH, PIPE_W, gy - by - capH);
+    box(p.x - o, by, PIPE_W + o * 2, capH);
+    ctx.fillStyle = "rgba(255,255,255,0.22)";
+    ctx.fillRect(p.x + 8, 0, 8, p.top - capH);
+    ctx.fillRect(p.x + 8, by + capH, 8, gy - by - capH);
+  }
+
+  function drawBird() {
+    ctx.save();
+    ctx.translate(bird.x, bird.y);
+    ctx.rotate(Math.max(-0.5, Math.min(1.2, bird.vy / 10)));
+    ctx.fillStyle = "#ffd23f"; ctx.strokeStyle = "#1f2d3d"; ctx.lineWidth = 2.5;
+    ctx.beginPath(); ctx.arc(0, 0, bird.r, 0, 6.3); ctx.fill(); ctx.stroke();
+    var up = state === "playing" && bird.vy < 0;
+    ctx.fillStyle = "#f4a300";
+    ctx.beginPath(); ctx.ellipse(-4, up ? -2 : 4, 7, 4.5, up ? -0.5 : 0.4, 0, 6.3); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = "#fff";
+    ctx.beginPath(); ctx.arc(6, -4, 4.5, 0, 6.3); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = "#1f2d3d";
+    ctx.beginPath(); ctx.arc(7.5, -4, 1.8, 0, 6.3); ctx.fill();
+    ctx.fillStyle = "#ff6b35";
+    ctx.beginPath(); ctx.moveTo(11, 0); ctx.lineTo(21, 3); ctx.lineTo(11, 7); ctx.closePath(); ctx.fill(); ctx.stroke();
+    ctx.restore();
+  }
+
+  function ground() {
+    ctx.fillStyle = "#d9c27a"; ctx.fillRect(0, H - GROUND_H, W, GROUND_H);
+    ctx.fillStyle = "#6fbf4a"; ctx.fillRect(0, H - GROUND_H, W, 16);
+    ctx.fillStyle = "#58a339";
+    for (var x = groundX - 24; x < W + 24; x += 24) {
+      ctx.beginPath(); ctx.moveTo(x, H - GROUND_H); ctx.lineTo(x + 12, H - GROUND_H + 16); ctx.lineTo(x + 24, H - GROUND_H); ctx.fill();
+    }
+    ctx.strokeStyle = "#1f2d3d"; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(0, H - GROUND_H); ctx.lineTo(W, H - GROUND_H); ctx.stroke();
+  }
+
+  function text(str, x, y, size, color) {
+    ctx.font = "bold " + size + "px 'Trebuchet MS','Segoe UI',sans-serif";
+    ctx.textAlign = "center"; ctx.lineJoin = "round";
+    ctx.lineWidth = Math.max(4, size / 6); ctx.strokeStyle = "#1f2d3d";
+    ctx.strokeText(str, x, y);
+    ctx.fillStyle = color || "#fff"; ctx.fillText(str, x, y);
+  }
+
+  function draw() {
+    ctx.clearRect(0, 0, W, H);
+    cloud(60, 130, 1); cloud(250, 90, 0.8); cloud(300, 210, 1.1);
+    for (var i = 0; i < pipes.length; i++) pipe(pipes[i]);
+    ground(); drawBird();
+
+    if (state === "playing") text(String(score), W / 2, 100, 56);
+    if (state === "ready") {
+      text("Flappy Bird", W / 2, 200, 46, "#ffd23f");
+      text("Tap, click or press Space", W / 2, 400, 20);
+      text("to flap", W / 2, 428, 20);
+      if (best > 0) text("Best: " + best, W / 2, 470, 22);
+      if (!user) text(online ? "Log in to join the leaderboard" : "Offline mode", W / 2, 510, 16);
+    }
+    if (state === "over") {
+      ctx.fillStyle = "rgba(21,50,67,0.55)"; ctx.fillRect(0, 0, W, H);
+      text("Game over", W / 2, 220, 44, "#ff6b6b");
+      text("Score: " + score, W / 2, 290, 30);
+      text("Best: " + best, W / 2, 330, 30, "#ffd23f");
+      if (online && !user) text("Log in to save your score", W / 2, 375, 16);
+      if (overTimer <= 0) text("Tap or press Space to retry", W / 2, 420, 20);
+    }
+  }
+
+  (function loop() { update(); draw(); requestAnimationFrame(loop); })();
+})();
+</script>
+</body>
+</html>
